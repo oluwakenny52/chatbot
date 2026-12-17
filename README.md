@@ -1,19 +1,17 @@
-# 💬 Chatbot template
+# 🧠 Multi-model Chatbot
 
-A simple Streamlit app that shows how to build a chatbot using OpenAI's GPT-3.5.
+Streamlit chat over OpenAI and Google Gemini with three modes: single model,
+both in parallel, and a debate mode where the two read each other's reasoning,
+rebut for N rounds, and a synthesizer writes the final answer. All thinking
+streams are shown live.
 
-[![Open in Streamlit](https://static.streamlit.io/badges/streamlit_badge_black_white.svg)](https://chatbot-template.streamlit.app/)
+## Local run
 
-### How to run it on your own machine
+1. `pip install -r requirements.txt`
+2. Create `.streamlit/secrets.toml` with `OPENAI_API_KEY` and `GEMINI_API_KEY`.
+3. `streamlit run streamlit_app.py`
 
-1. Install the requirements
+## Deploy
 
-   ```
-   $ pip install -r requirements.txt
-   ```
-
-2. Run the app
-
-   ```
-   $ streamlit run streamlit_app.py
-   ```
+Push the repo without `secrets.toml`, then paste the same TOML into
+**Settings → Secrets** on share.streamlit.io.
