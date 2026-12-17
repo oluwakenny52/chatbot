@@ -1,17 +1,37 @@
 # 🧠 Multi-model Chatbot
 
-Streamlit chat over OpenAI and Google Gemini with three modes: single model,
-both in parallel, and a debate mode where the two read each other's reasoning,
-rebut for N rounds, and a synthesizer writes the final answer. All thinking
-streams are shown live.
+Version 1.0
+
+Streamlit chat over Venice, OpenAI, Google Gemini, Groq, OpenRouter, Ollama Cloud
+and a local Ollama fallback. Models answer alone, answer side by side, or run a
+reasoning pipeline: plan, answer, cross-review, revise, judge.
+
+## Getting API keys
+
+| Provider | Cost | Card | Where |
+|---|---|---|---|
+| Venice | free tier, uncensored | no | https://venice.ai/settings/api |
+| Groq | free tier | no | https://console.groq.com/keys |
+| OpenRouter | free `:free` models | no | https://openrouter.ai/keys |
+| Google Gemini | free tier | no | https://aistudio.google.com/apikey |
+| Ollama Cloud | starter credits | no | https://ollama.com/settings/keys |
+| OpenAI | paid | yes | https://platform.openai.com/account/api-keys |
+| Ollama local | free, own machine | no | https://ollama.com |
+
+One working key is enough.
+
+## Unrestricted mode
+
+The sidebar toggle strips disclaimers and hedging. Real uncensored output comes
+from the model: `venice-uncensored` or `deepseek-v4-1-flash-1017-uncensored` on
+Venice, `dolphin3` locally.
+
+## Deploy
+
+Paste keys into **Settings → Secrets** on share.streamlit.io.
 
 ## Local run
 
 1. `pip install -r requirements.txt`
-2. Create `.streamlit/secrets.toml` with `OPENAI_API_KEY` and `GEMINI_API_KEY`.
+2. Fill `.streamlit/secrets.toml`
 3. `streamlit run streamlit_app.py`
-
-## Deploy
-
-Push the repo without `secrets.toml`, then paste the same TOML into
-**Settings → Secrets** on share.streamlit.io.
