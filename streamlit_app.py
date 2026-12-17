@@ -109,8 +109,10 @@ def as_bool(value, default=False) -> bool:
 
 def init_state() -> None:
     st.session_state.setdefault("turns", [])
-    st.session_state.setdefault("usage", {"openai": {"prompt": 0, "completion": 0},
-                                          "gemini": {"prompt": 0, "completion": 0}})
+    st.session_state.setdefault(
+        "usage",
+        {"openai": {"prompt": 0, "completion": 0}, "gemini": {"prompt": 0, "completion": 0}},
+    )
     st.session_state.setdefault("system_prompt", DEFAULT_SYSTEM_PROMPT)
 
 
@@ -195,8 +197,7 @@ def openai_messages(system: str, context: str, transcript: list[dict], provider:
     body = instruction
     if context:
         body = f"{context}\n\n---\n\n{instruction}"
-    messages = [{"role": "system", "content": system},
-                {"role": "user", "content": body}]
+    messages = [{"role": "system", "content": system}, {"role": "user", "content": body}]
     for e in transcript:
         role = "assistant" if e["provider"] == provider else "user"
         text = e["content"]
@@ -389,7 +390,6 @@ def run_turn(settings: dict, prompt: str) -> None:
     st.session_state.turns.append(turn)
 
     participants = settings["participants"]
-    context = settings["context"]
     rounds = settings["rounds"] if settings["mode"] == "debate" else 1
 
     for rnd in range(rounds):
@@ -408,7 +408,6 @@ def run_turn(settings: dict, prompt: str) -> None:
             entry = call_provider(provider, settings, turn["responses"], instruction, box)
             entry["round"] = rnd + 1
             turn["responses"].append(entry)
-            st.session_state.turns[-1] = turn
 
     if settings["mode"] == "debate" and len(participants) > 1:
         synth = settings["synthesizer"]
@@ -422,7 +421,6 @@ def run_turn(settings: dict, prompt: str) -> None:
         )
         entry = call_provider(synth, settings, turn["responses"], instruction, box)
         turn["final"] = entry["content"]
-        st.session_state.turns[-1] = turn
 
 
 # --------------------------------------------------------------------------- #
@@ -455,28 +453,27 @@ def render_sidebar() -> dict:
 
         st.divider()
         st.header("🧭 Mode")
-        mode = st.radio("How should the models work?", list(MODES),
-                        format_func=lambda m: MODES[m], horizontal=False)
+        mode = st.radio("How should the models work?", list(MODES), format_func=lambda m: MODES[m])
 
-        participants = []
+        participants: list[str] = []
         if mode == "single":
-            only = st.radio("Provider", [p for p in PROVIDERS if have[p]] or list(PROVIDERS),
+            options = [p for p in PROVIDERS if have[p]] or list(PROVIDERS)
+            only = st.radio("Provider", options,
                             format_func=lambda p: PROVIDERS[p]["label"], horizontal=True)
             participants = [only]
         else:
             st.caption("Participants")
             for p in PROVIDERS:
-                if have[p]:
-                    if st.checkbox(PROVIDERS[p]["label"], value=True, key=f"part-{p}"):
-                        participants.append(p)
+                if have[p] and st.checkbox(PROVIDERS[p]["label"], value=True, key=f"part-{p}"):
+                    participants.append(p)
 
         st.divider()
         st.header("🤖 Models")
         models: dict[str, str] = {}
         for p in PROVIDERS:
             names = list(PROVIDERS[p]["models"])
-            if p == "gemini" and env_gemini_model:
-                default = env_gemini_model if env_gemini_model in names else names[0]
+            if p == "gemini" and env_gemini_model in names:
+                default = env_gemini_model
             else:
                 default = names[0]
             models[p] = st.selectbox(
@@ -510,8 +507,10 @@ def render_sidebar() -> dict:
         if st.button("🧹 Clear chat", use_container_width=True,
                      disabled=not st.session_state.turns):
             st.session_state.turns = []
-            st.session_state.usage = {"openai": {"prompt": 0, "completion": 0},
-                                      "gemini": {"prompt": 0, "completion": 0}}
+            st.session_state.usage = {
+                "openai": {"prompt": 0, "completion": 0},
+                "gemini": {"prompt": 0, "completion": 0},
+            }
             st.rerun()
 
         if st.session_state.turns:
@@ -549,7 +548,9 @@ def render_sidebar() -> dict:
 def render_entry(entry: dict) -> None:
     provider = entry["provider"]
     with st.chat_message("assistant", avatar=PROVIDERS[provider]["avatar"]):
-        st.caption(f"**{PROVIDERS[provider]['label']}** · `{entry['model']}` · round {entry.get('round', 1)}")
+        st.caption(
+            f"**{PROVIDERS[provider]['label']}** · `{entry['model']}` · round {entry.get('round', 1)}"
+        )
         if entry.get("thinking"):
             with st.expander("🧠 Thinking", expanded=False):
                 st.markdown(entry["thinking"])
@@ -563,8 +564,11 @@ def main() -> None:
 
     settings = render_sidebar()
 
-    if not any(settings["participants"]):
-        st.info("Add at least one API key and pick a provider.", icon="🗝️")
+    if not (settings["openai_key"] or settings["gemini_key"]):
+        st.info("Add at least one API key to continue.", icon="🗝️")
+        return
+    if not settings["participants"]:
+        st.info("Pick at least one provider under Mode.", icon="🧭")
         return
 
     for turn in st.session_state.turns:
@@ -583,9 +587,8 @@ def main() -> None:
 
     if st.session_state.turns:
         if st.button("🔄 Regenerate last turn"):
-            last = st.session_state.turns.pop()
-            st.session_state.turns.append({"user": last["user"], "responses": [], "final": None})
-            run_turn(settings, last["user"])
+            last_user = st.session_state.turns.pop()["user"]
+            run_turn(settings, last_user)
             st.rerun()
 
     scroll_to_bottom()
