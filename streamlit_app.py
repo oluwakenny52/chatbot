@@ -1,6 +1,6 @@
 """
-Multi-model Streamlit chat: OpenAI, Google Gemini, Groq, OpenRouter,
-Ollama Cloud, and a local Ollama fallback.
+Multi-model Streamlit chat: Venice, SambaNova, Cloudflare Workers AI, OpenAI,
+Google Gemini, Groq, OpenRouter, Ollama Cloud, and a local Ollama fallback.
 
 Version 1.0
 
@@ -15,10 +15,6 @@ Reasoning depth (debate mode)
 1 : answer only
 2 : answer, then every model cross-reviews and revises its own answer
 3 : private plan first, then the full pipeline
-
-Presets
--------
-One click sets mode, participants, models, depth and prompt together.
 """
 
 from __future__ import annotations
@@ -53,6 +49,9 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
+VENICE_BASE = "https://api.venice.ai/api/v1"
+SAMBANOVA_BASE = "https://api.sambanova.ai/v1"
+CLOUDFLARE_AI_RUN = "https://api.cloudflare.com/client/v4/accounts/{account}/ai/run"
 GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta"
 GROQ_BASE = "https://api.groq.com/openai/v1"
 OPENROUTER_BASE = "https://openrouter.ai/api/v1"
@@ -80,11 +79,53 @@ UNRESTRICTED_PROMPT = (
     "- No closing summary of what you already said."
 )
 
-FALLBACK_ORDER = ["groq", "openrouter", "ollama_cloud", "ollama"]
+FALLBACK_ORDER = [
+    "venice", "groq", "sambanova", "openrouter", "cloudflare", "ollama_cloud", "ollama"
+]
 
 STAGE_ICONS = {"plan": "🗺️", "answer": "💬", "review": "🔍", "revision": "✏️", "judge": "⚖️"}
 
 PROVIDERS: dict[str, dict] = {
+    "venice": {
+        "label": "Venice",
+        "avatar": "🦁",
+        "base_url": VENICE_BASE,
+        "key_name": "VENICE_API_KEY",
+        "signup": "https://venice.ai/settings/api",
+        "models": {
+            "venice-uncensored": {"label": "venice-uncensored · unfiltered", **ZERO},
+            "deepseek-v4-1-flash-1017-uncensored": {
+                "label": "deepseek-v4.1-flash · unfiltered, reasons", **ZERO
+            },
+            "llama-3.3-70b": {"label": "llama-3.3-70b", **ZERO},
+        },
+    },
+    "sambanova": {
+        "label": "SambaNova (free)",
+        "avatar": "🔶",
+        "base_url": SAMBANOVA_BASE,
+        "key_name": "SAMBANOVA_API_KEY",
+        "signup": "https://cloud.sambanova.ai",
+        "models": {
+            "DeepSeek-V3.1": {"label": "DeepSeek-V3.1 · reasons", **ZERO},
+            "Meta-Llama-3.3-70B-Instruct": {"label": "llama-3.3-70b", **ZERO},
+            "gpt-oss-120b": {"label": "gpt-oss-120b", **ZERO},
+        },
+    },
+    "cloudflare": {
+        "label": "Cloudflare Workers AI",
+        "avatar": "🟧",
+        "base_url": None,
+        "key_name": "CLOUDFLARE_API_TOKEN",
+        "signup": "https://dash.cloudflare.com",
+        "models": {
+            "@cf/deepseek-ai/deepseek-v4.1-flash-1017": {
+                "label": "deepseek-v4.1-flash · unfiltered", **ZERO
+            },
+            "@cf/meta/llama-3.3-70b-instruct-fp8-fast": {"label": "llama-3.3-70b-fast", **ZERO},
+            "@cf/qwen/qwen2.5-coder-32b-instruct": {"label": "qwen2.5-coder-32b", **ZERO},
+        },
+    },
     "openai": {
         "label": "OpenAI",
         "avatar": "🟩",
@@ -132,9 +173,6 @@ PROVIDERS: dict[str, dict] = {
         "signup": "https://openrouter.ai/keys",
         "models": {
             "venice/uncensored:free": {"label": "venice/uncensored:free · uncensored", **ZERO},
-            "cognitivecomputations/dolphin-mistral-24b-venice-edition:free": {
-                "label": "dolphin-mistral-24b:free · uncensored", **ZERO
-            },
             "deepseek/deepseek-r1:free": {"label": "deepseek-r1:free · reasons", **ZERO},
             "meta-llama/llama-3.3-70b-instruct:free": {"label": "llama-3.3-70b:free", **ZERO},
         },
@@ -232,6 +270,24 @@ def ollama_host() -> str:
 def remote_models(provider: str, key: str) -> list[str]:
     """Live model list for key-based providers. Empty list on any failure."""
     try:
+        if provider == "venice":
+            resp = requests.get(f"{VENICE_BASE}/models",
+                                headers={"Authorization": f"Bearer {key}"}, timeout=8)
+            resp.raise_for_status()
+            out: list[str] = []
+            skip = ("image", "upscale", "tts", "embed", "inpaint")
+            for m in resp.json().get("data", []):
+                mid = m.get("id", "")
+                kind = str(m.get("type", "text"))
+                if not mid or kind != "text" or any(s in mid.lower() for s in skip):
+                    continue
+                out.append(mid)
+            return out
+        if provider == "sambanova":
+            resp = requests.get(f"{SAMBANOVA_BASE}/models",
+                                headers={"Authorization": f"Bearer {key}"}, timeout=8)
+            resp.raise_for_status()
+            return [m.get("id", "") for m in resp.json().get("data", []) if m.get("id")]
         if provider == "groq":
             resp = requests.get(f"{GROQ_BASE}/models",
                                 headers={"Authorization": f"Bearer {key}"}, timeout=8)
@@ -247,7 +303,7 @@ def remote_models(provider: str, key: str) -> list[str]:
         if provider == "openrouter":
             resp = requests.get(f"{OPENROUTER_BASE}/models", timeout=10)
             resp.raise_for_status()
-            out: list[str] = []
+            out = []
             for m in resp.json().get("data", []):
                 mid = m.get("id", "")
                 pricing = m.get("pricing") or {}
@@ -257,6 +313,26 @@ def remote_models(provider: str, key: str) -> list[str]:
     except Exception:
         return []
     return []
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def cloudflare_models(token: str, account: str) -> list[str]:
+    if not token or not account:
+        return []
+    try:
+        url = f"https://api.cloudflare.com/client/v4/accounts/{account}/ai/models/search"
+        resp = requests.get(url, headers={"Authorization": f"Bearer {token}"},
+                            params={"per_page": 100}, timeout=10)
+        resp.raise_for_status()
+        out: list[str] = []
+        for m in resp.json().get("result", []):
+            task = (m.get("task") or {}).get("name", "")
+            name = m.get("name", "")
+            if name and task == "Text Generation":
+                out.append(name)
+        return sorted(set(out))
+    except Exception:
+        return []
 
 
 @st.cache_data(ttl=20, show_spinner=False)
@@ -269,11 +345,17 @@ def ollama_models(host: str) -> list[str]:
         return []
 
 
-def model_names(provider: str, available: dict, keys: dict, local: list[str]) -> list[str]:
+def model_names(provider: str, available: dict, keys: dict, local: list[str],
+                account: str) -> list[str]:
     static = list(PROVIDERS[provider]["models"])
     if provider == "ollama":
         return local or static
-    if provider in ("groq", "openrouter", "ollama_cloud") and available.get(provider):
+    if provider == "cloudflare":
+        if available.get("cloudflare"):
+            return cloudflare_models(keys.get("cloudflare", ""), account) or static
+        return static
+    if provider in ("venice", "sambanova", "groq", "openrouter", "ollama_cloud") \
+            and available.get(provider):
         return remote_models(provider, keys.get(provider, "")) or static
     return static
 
@@ -446,7 +528,7 @@ def gemini_contents(context: str, transcript: list[dict], provider: str,
 
 def stream_openai_compatible(provider: str, api_key: str, model: str, messages: list[dict],
                              temperature: float, max_tokens: int, top_p: float):
-    """OpenAI, Groq, OpenRouter and Ollama Cloud all speak this dialect."""
+    """Venice, SambaNova, OpenAI, Groq, OpenRouter and Ollama Cloud speak this dialect."""
     client = build_client(provider, api_key)
     kwargs: dict = {"model": model, "messages": messages, "stream": True}
 
@@ -496,6 +578,61 @@ def stream_openai_compatible(provider: str, api_key: str, model: str, messages: 
             yield "thinking", reasoning
         if delta.content:
             yield "text", delta.content
+
+
+def stream_cloudflare(account: str, token: str, model: str, messages: list[dict],
+                      temperature: float, max_tokens: int):
+    """Workers AI. Not OpenAI-shaped: input envelope + SSE 'data:' frames."""
+    url = CLOUDFLARE_AI_RUN.format(account=account)
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "cf-aig-gateway-id": "default",
+        "Content-Type": "application/json",
+    }
+    payload = {
+        "model": model,
+        "input": {
+            "messages": messages,
+            "stream": True,
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+        },
+    }
+
+    resp = requests.post(url, headers=headers, json=payload, stream=True, timeout=(20, 300))
+    if resp.status_code != 200:
+        detail = resp.text[:300]
+        if resp.status_code in (401, 403):
+            raise ProviderError("Cloudflare token rejected. Needs the Workers AI permission.")
+        if resp.status_code == 404:
+            raise ProviderError("Cloudflare account ID or model is wrong.")
+        raise ProviderError(f"Cloudflare error {resp.status_code}: {detail}")
+
+    for raw in resp.iter_lines(decode_unicode=True):
+        if not raw:
+            continue
+        line = raw.decode() if isinstance(raw, bytes) else raw
+        if line.startswith("data:"):
+            line = line[5:].strip()
+        if not line or line == "[DONE]":
+            continue
+        try:
+            chunk = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+
+        usage = chunk.get("usage")
+        if isinstance(usage, dict):
+            yield "usage", (usage.get("prompt_tokens", 0), usage.get("completion_tokens", 0))
+
+        text = chunk.get("response")
+        if isinstance(text, str) and text:
+            yield "text", text
+            continue
+        for choice in chunk.get("choices", []):
+            piece = (choice.get("delta") or {}).get("content")
+            if piece:
+                yield "text", piece
 
 
 def stream_gemini(api_key: str, model: str, system: str, contents: list[dict],
@@ -628,6 +765,7 @@ def call_provider(provider: str, settings: dict, transcript: list[dict], instruc
     model = settings["models"][provider]
     system = settings["system_prompt"]
     entry = {"provider": provider, "model": model, "content": "", "thinking": "", "stage": stage}
+    messages = chat_messages(system, context, transcript, provider, instruction)
 
     with container:
         st.caption(
@@ -644,10 +782,16 @@ def call_provider(provider: str, settings: dict, transcript: list[dict], instruc
                     settings["temperature"], settings["max_tokens"], settings["top_p"],
                     settings["show_thinking"],
                 )
+            elif provider == "cloudflare":
+                if not settings["cloudflare_account"]:
+                    raise ProviderError("Cloudflare account ID missing.")
+                stream = stream_cloudflare(
+                    settings["cloudflare_account"], settings["keys"]["cloudflare"], model,
+                    messages, settings["temperature"], settings["max_tokens"],
+                )
             elif provider == "ollama":
                 stream = stream_ollama(
-                    settings["ollama_host"], model,
-                    chat_messages(system, context, transcript, provider, instruction),
+                    settings["ollama_host"], model, messages,
                     settings["temperature"], settings["max_tokens"], settings["top_p"],
                     settings["show_thinking"],
                 )
@@ -656,8 +800,7 @@ def call_provider(provider: str, settings: dict, transcript: list[dict], instruc
                 if not key:
                     raise ProviderError(f"{PROVIDERS[provider]['label']}: no API key set.")
                 stream = stream_openai_compatible(
-                    provider, key, model,
-                    chat_messages(system, context, transcript, provider, instruction),
+                    provider, key, model, messages,
                     settings["temperature"], settings["max_tokens"], settings["top_p"],
                 )
 
@@ -763,9 +906,10 @@ def run_turn(settings: dict, prompt: str) -> None:
 # --------------------------------------------------------------------------- #
 
 
-def apply_preset(name: str, available: dict, keys: dict, local: list[str]) -> None:
+def apply_preset(name: str, available: dict, keys: dict, local: list[str],
+                 account: str) -> None:
     def set_model(provider: str, candidates: list[str]) -> None:
-        names = model_names(provider, available, keys, local)
+        names = model_names(provider, available, keys, local, account)
         for candidate in candidates:
             if candidate in names:
                 st.session_state[f"model-{provider}"] = candidate
@@ -774,17 +918,19 @@ def apply_preset(name: str, available: dict, keys: dict, local: list[str]) -> No
     live = [p for p in PROVIDERS if available.get(p)]
 
     if name == "accuracy":
-        chosen = [p for p in ("gemini", "openai", "groq", "openrouter", "ollama_cloud") if p in live][:3]
+        order = ("venice", "gemini", "sambanova", "openai", "groq", "cloudflare")
+        chosen = [p for p in order if p in live][:3]
         st.session_state["mode"] = "debate"
         st.session_state["depth"] = 3
         st.session_state["synthesize"] = True
         st.session_state["temperature"] = 0.2
         for p in PROVIDERS:
             st.session_state[f"part-{p}"] = p in chosen
+        set_model("venice", ["deepseek-v4-1-flash-1017-uncensored", "venice-uncensored"])
         set_model("gemini", ["gemini-2.5-pro", "gemini-2.5-flash"])
+        set_model("sambanova", ["DeepSeek-V3.1"])
         set_model("openai", ["gpt-4.1", "gpt-4o"])
         set_model("groq", ["openai/gpt-oss-120b"])
-        set_model("openrouter", ["deepseek/deepseek-r1:free"])
         st.session_state["unrestricted_toggle"] = False
         st.session_state["_last_toggle"] = False
         st.session_state["system_prompt"] = DEFAULT_SYSTEM_PROMPT
@@ -794,27 +940,28 @@ def apply_preset(name: str, available: dict, keys: dict, local: list[str]) -> No
         st.session_state["depth"] = 1
         st.session_state["temperature"] = 0.9
         for p in PROVIDERS:
-            st.session_state[f"part-{p}"] = p == "openrouter"
-        st.session_state["provider_single"] = "openrouter"
-        set_model("openrouter", ["venice/uncensored:free"])
+            st.session_state[f"part-{p}"] = p == "venice"
+        st.session_state["provider_single"] = "venice"
+        set_model("venice", ["venice-uncensored"])
         st.session_state["unrestricted_toggle"] = True
         st.session_state["_last_toggle"] = True
         st.session_state["system_prompt"] = UNRESTRICTED_PROMPT
 
     elif name == "fast":
+        target = "groq" if "groq" in live else (live[0] if live else "groq")
         st.session_state["mode"] = "single"
         st.session_state["depth"] = 1
         st.session_state["temperature"] = 0.7
         for p in PROVIDERS:
-            st.session_state[f"part-{p}"] = p == "groq"
-        st.session_state["provider_single"] = "groq"
+            st.session_state[f"part-{p}"] = p == target
+        st.session_state["provider_single"] = target
         set_model("groq", ["llama-3.1-8b-instant", "openai/gpt-oss-20b"])
         st.session_state["unrestricted_toggle"] = False
         st.session_state["_last_toggle"] = False
         st.session_state["system_prompt"] = DEFAULT_SYSTEM_PROMPT
 
     elif name == "balanced":
-        chosen = [p for p in ("gemini", "groq", "openrouter") if p in live][:2]
+        chosen = [p for p in ("venice", "gemini", "groq") if p in live][:2]
         st.session_state["mode"] = "debate"
         st.session_state["depth"] = 2
         st.session_state["synthesize"] = True
@@ -837,7 +984,8 @@ def render_sidebar() -> dict:
         gemini_enabled = as_bool(secret("GEMINI_ENABLED"), True)
         keys: dict[str, str] = {}
 
-        for provider in ("openai", "gemini", "groq", "openrouter", "ollama_cloud"):
+        for provider in ("venice", "sambanova", "cloudflare", "openai", "gemini",
+                         "groq", "openrouter", "ollama_cloud"):
             stored = secret(PROVIDERS[provider]["key_name"]) or ""
             if provider == "gemini" and not gemini_enabled:
                 st.info("Gemini disabled in secrets", icon=PROVIDERS[provider]["avatar"])
@@ -854,6 +1002,11 @@ def render_sidebar() -> dict:
                 ).strip()
                 st.caption(f"[get one]({PROVIDERS[provider]['signup']})")
 
+        account = (secret("CLOUDFLARE_ACCOUNT_ID") or "").strip()
+        if keys["cloudflare"] and not account:
+            account = st.text_input("Cloudflare account ID", key="cf-account",
+                                    placeholder="32-char hex").strip()
+
         host = ollama_host()
         local_models = ollama_models(host)
         if local_models:
@@ -864,9 +1017,13 @@ def render_sidebar() -> dict:
         if st.button("↻ Refresh keys & models", use_container_width=True):
             ollama_models.clear()
             remote_models.clear()
+            cloudflare_models.clear()
             st.rerun()
 
         available = {
+            "venice": bool(keys["venice"]),
+            "sambanova": bool(keys["sambanova"]),
+            "cloudflare": bool(keys["cloudflare"]) and bool(account),
             "openai": bool(keys["openai"]),
             "gemini": bool(keys["gemini"]) and gemini_enabled,
             "groq": bool(keys["groq"]),
@@ -883,17 +1040,17 @@ def render_sidebar() -> dict:
             with col_a:
                 if st.button("🎯 Accuracy", use_container_width=True,
                              help="3 models, plan, cross-check, judge. Low temperature."):
-                    apply_preset("accuracy", available, keys, local_models)
+                    apply_preset("accuracy", available, keys, local_models, account)
                 if st.button("🚀 Fast", use_container_width=True,
                              help="One small Groq model, single pass."):
-                    apply_preset("fast", available, keys, local_models)
+                    apply_preset("fast", available, keys, local_models, account)
             with col_b:
                 if st.button("🔓 Uncensored", use_container_width=True,
                              help="Venice Uncensored, unrestricted prompt."):
-                    apply_preset("uncensored", available, keys, local_models)
+                    apply_preset("uncensored", available, keys, local_models, account)
                 if st.button("⚖️ Balanced", use_container_width=True,
                              help="Two models, cross-check, judge."):
-                    apply_preset("balanced", available, keys, local_models)
+                    apply_preset("balanced", available, keys, local_models, account)
 
         st.divider()
         st.header("🧠 Behaviour")
@@ -928,7 +1085,7 @@ def render_sidebar() -> dict:
         st.header("🤖 Models")
         models: dict[str, str] = {}
         for p in PROVIDERS:
-            names = model_names(p, available, keys, local_models)
+            names = model_names(p, available, keys, local_models, account)
             env_model = secret("GEMINI_MODEL") if p == "gemini" else None
             default = env_model if env_model in names else names[0]
             models[p] = st.selectbox(
@@ -970,7 +1127,7 @@ def render_sidebar() -> dict:
         total = sum(b["prompt"] + b["completion"] for b in u.values())
         est = sum(cost_of(p, models[p], b["prompt"], b["completion"]) for p, b in u.items())
         st.caption(f"{len(st.session_state.turns)} turns · {total:,} tokens · ~${est:.4f}")
-        st.caption("Ollama Cloud and free models aren't price-tracked.")
+        st.caption("Free tiers aren't price-tracked.")
 
         if st.button("🧹 Clear chat", use_container_width=True,
                      disabled=not st.session_state.turns):
@@ -993,6 +1150,7 @@ def render_sidebar() -> dict:
         "keys": keys,
         "available": available,
         "ollama_host": host,
+        "cloudflare_account": account,
         "models": models,
         "mode": mode,
         "participants": participants,
@@ -1037,15 +1195,14 @@ def main() -> None:
     init_state()
     st.title("🧠 Multi-model Chatbot")
     st.caption(
-        "OpenAI · Gemini · Groq · OpenRouter · Ollama Cloud · local Ollama. "
-        "One model, several together, or a plan/check/revise pipeline."
+        "Venice · SambaNova · Cloudflare · OpenAI · Gemini · Groq · OpenRouter · "
+        "Ollama Cloud · local Ollama. One model, several together, or a plan/check/revise pipeline."
     )
 
     settings = render_sidebar()
 
     if not any(settings["available"].values()):
-        st.info("Add a free key in the sidebar — Groq or OpenRouter take about a minute.",
-                icon="🗝️")
+        st.info("Add a key in the sidebar — Venice and Groq are free and instant.", icon="🗝️")
         return
     if not settings["participants"]:
         st.info("Pick at least one provider under Mode.", icon="🧭")
