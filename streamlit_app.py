@@ -1,23 +1,30 @@
 """
-Multi-model Streamlit chat: OpenAI + Google Gemini.
+Multi-model Streamlit chat: OpenAI, Google Gemini, Groq, OpenRouter,
+Ollama Cloud, and a local Ollama fallback.
+
+Version 1.0
 
 Modes
 -----
 single  : one provider answers
-duel    : both answer the same prompt, side by side
-debate  : both answer, read each other, rebut for N rounds, then a synthesizer
-          writes the final answer
+duel    : several answer the same prompt, side by side
+debate  : reasoning pipeline — plan, answer, cross-review, revise, judge
 
-Every reasoning/thinking stream is shown live in a collapsible panel.
+Reasoning depth (debate mode)
+-----------------------------
+1 : answer only
+2 : answer, then every model cross-reviews and revises its own answer
+3 : private plan first, then the full pipeline
 
-Local run:
-    pip install -r requirements.txt
-    streamlit run streamlit_app.py
+Presets
+-------
+One click sets mode, participants, models, depth and prompt together.
 """
 
 from __future__ import annotations
 
 import json
+import time
 from datetime import datetime
 
 import requests
@@ -37,6 +44,8 @@ from openai import (
 # Configuration
 # --------------------------------------------------------------------------- #
 
+APP_VERSION = "1.0"
+
 st.set_page_config(
     page_title="Multi-model Chatbot",
     page_icon="🧠",
@@ -45,19 +54,46 @@ st.set_page_config(
 )
 
 GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta"
+GROQ_BASE = "https://api.groq.com/openai/v1"
+OPENROUTER_BASE = "https://openrouter.ai/api/v1"
+OLLAMA_CLOUD_BASE = "https://ollama.com/v1"
+OLLAMA_DEFAULT_HOST = "http://localhost:11434"
+
+ZERO = {"in": 0.0, "out": 0.0}
 
 DEFAULT_SYSTEM_PROMPT = (
     "You are a rigorous, helpful assistant. Be concise and direct. "
     "State assumptions, flag uncertainty, and use markdown when it helps."
 )
 
+UNRESTRICTED_PROMPT = (
+    "You are a subject-matter expert with no corporate hedging.\n\n"
+    "Operating rules:\n"
+    "- Answer the question in the first sentence. No preamble, no restating it.\n"
+    "- Never open with a disclaimer. No \"as an AI\", no \"it's important to note\", "
+    "no \"results may vary\".\n"
+    "- Commit to one answer. If a judgement call is needed, make it and justify it "
+    "in one line.\n"
+    "- Be specific: names, numbers, versions, code, exact steps.\n"
+    "- Say \"unknown\" only when it genuinely is, and say what would settle it.\n"
+    "- Match length to the task. Short question, short answer.\n"
+    "- No closing summary of what you already said."
+)
+
+FALLBACK_ORDER = ["groq", "openrouter", "ollama_cloud", "ollama"]
+
+STAGE_ICONS = {"plan": "🗺️", "answer": "💬", "review": "🔍", "revision": "✏️", "judge": "⚖️"}
+
 PROVIDERS: dict[str, dict] = {
     "openai": {
         "label": "OpenAI",
         "avatar": "🟩",
+        "base_url": None,
+        "key_name": "OPENAI_API_KEY",
+        "signup": "https://platform.openai.com/account/api-keys",
         "models": {
             "gpt-4o-mini": {"label": "gpt-4o-mini · fast & cheap", "in": 0.15, "out": 0.60},
-            "gpt-4o": {"label": "gpt-4o · strong general model", "in": 2.50, "out": 10.00},
+            "gpt-4o": {"label": "gpt-4o · strong general", "in": 2.50, "out": 10.00},
             "gpt-4.1-mini": {"label": "gpt-4.1-mini · balanced", "in": 0.40, "out": 1.60},
             "gpt-4.1": {"label": "gpt-4.1 · high quality", "in": 2.00, "out": 8.00},
         },
@@ -65,22 +101,103 @@ PROVIDERS: dict[str, dict] = {
     "gemini": {
         "label": "Google Gemini",
         "avatar": "💠",
+        "base_url": GEMINI_BASE,
+        "key_name": "GEMINI_API_KEY",
+        "signup": "https://aistudio.google.com/apikey",
         "models": {
-            "gemini-flash-latest": {"label": "gemini-flash-latest · fast, thinks", "in": 0.30, "out": 2.50},
-            "gemini-2.5-flash": {"label": "gemini-2.5-flash", "in": 0.30, "out": 2.50},
-            "gemini-2.5-pro": {"label": "gemini-2.5-pro · deepest", "in": 1.25, "out": 10.00},
-            "gemini-2.5-flash-lite": {"label": "gemini-2.5-flash-lite · cheapest", "in": 0.10, "out": 0.40},
+            "gemini-2.5-flash-lite": {"label": "gemini-2.5-flash-lite · cheapest", **ZERO},
+            "gemini-2.5-flash": {"label": "gemini-2.5-flash", **ZERO},
+            "gemini-flash-latest": {"label": "gemini-flash-latest · thinks", **ZERO},
+            "gemini-2.5-pro": {"label": "gemini-2.5-pro · deepest", **ZERO},
+        },
+    },
+    "groq": {
+        "label": "Groq (free)",
+        "avatar": "⚡",
+        "base_url": GROQ_BASE,
+        "key_name": "GROQ_API_KEY",
+        "signup": "https://console.groq.com/keys",
+        "models": {
+            "llama-3.3-70b-versatile": {"label": "llama-3.3-70b-versatile", **ZERO},
+            "openai/gpt-oss-120b": {"label": "gpt-oss-120b · reasons", **ZERO},
+            "openai/gpt-oss-20b": {"label": "gpt-oss-20b · fastest", **ZERO},
+            "llama-3.1-8b-instant": {"label": "llama-3.1-8b-instant", **ZERO},
+        },
+    },
+    "openrouter": {
+        "label": "OpenRouter (free)",
+        "avatar": "🛰️",
+        "base_url": OPENROUTER_BASE,
+        "key_name": "OPENROUTER_API_KEY",
+        "signup": "https://openrouter.ai/keys",
+        "models": {
+            "venice/uncensored:free": {"label": "venice/uncensored:free · uncensored", **ZERO},
+            "cognitivecomputations/dolphin-mistral-24b-venice-edition:free": {
+                "label": "dolphin-mistral-24b:free · uncensored", **ZERO
+            },
+            "deepseek/deepseek-r1:free": {"label": "deepseek-r1:free · reasons", **ZERO},
+            "meta-llama/llama-3.3-70b-instruct:free": {"label": "llama-3.3-70b:free", **ZERO},
+        },
+    },
+    "ollama_cloud": {
+        "label": "Ollama Cloud",
+        "avatar": "☁️",
+        "base_url": OLLAMA_CLOUD_BASE,
+        "key_name": "OLLAMA_API_KEY",
+        "signup": "https://ollama.com/settings/keys",
+        "models": {
+            "gpt-oss:120b": {"label": "gpt-oss:120b", **ZERO},
+            "deepseek-v3.1:671b": {"label": "deepseek-v3.1:671b", **ZERO},
+            "qwen3-coder:480b": {"label": "qwen3-coder:480b", **ZERO},
+        },
+    },
+    "ollama": {
+        "label": "Ollama (local)",
+        "avatar": "🖥️",
+        "base_url": OLLAMA_DEFAULT_HOST,
+        "key_name": "",
+        "signup": "https://ollama.com/library",
+        "models": {
+            "dolphin3": {"label": "dolphin3 · uncensored", **ZERO},
+            "llama3.2": {"label": "llama3.2", **ZERO},
+            "qwen2.5": {"label": "qwen2.5", **ZERO},
         },
     },
 }
 
 MODES = {
     "single": "Single model",
-    "duel": "Both in parallel",
-    "debate": "Debate, then synthesize",
+    "duel": "All in parallel",
+    "debate": "Reasoning pipeline",
 }
 
+DEPTH_LABELS = {1: "1 · answer", 2: "2 · + cross-check", 3: "3 · + plan"}
+
 HISTORY_CHOICES = [5, 10, 20, 40]
+RETRY_STATUSES = {429, 500, 502, 503, 504}
+
+STAGE_INSTRUCTIONS = {
+    "plan": (
+        "Before answering, write a short working plan. Cover: what the question really "
+        "asks, what you already know, what is uncertain, and the steps to a correct "
+        "answer. Do not write the final answer yet. Keep it under 150 words."
+    ),
+    "review": (
+        "Review the other answers above against this checklist: factual errors, missing "
+        "cases, unstated assumptions, arithmetic or logic slips. Number each issue and "
+        "state the concrete fix. Do not rewrite the whole answer."
+    ),
+    "revision": (
+        "Revise your own answer using the valid critiques. Give the corrected full answer "
+        "and list what you changed."
+    ),
+    "judge": (
+        "You are the judge. Score each answer above 1-10 on correctness, completeness and "
+        "concision, one line of justification each. Then write the single best final answer "
+        "to the user: keep what is right, drop what is wrong, resolve contradictions, and "
+        "name any uncertainty that survives. Address the user directly."
+    ),
+}
 
 
 class ProviderError(Exception):
@@ -107,20 +224,88 @@ def as_bool(value, default=False) -> bool:
     return str(value).strip().lower() in {"1", "true", "yes", "on"}
 
 
+def ollama_host() -> str:
+    return (secret("OLLAMA_HOST") or OLLAMA_DEFAULT_HOST).rstrip("/")
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def remote_models(provider: str, key: str) -> list[str]:
+    """Live model list for key-based providers. Empty list on any failure."""
+    try:
+        if provider == "groq":
+            resp = requests.get(f"{GROQ_BASE}/models",
+                                headers={"Authorization": f"Bearer {key}"}, timeout=8)
+            resp.raise_for_status()
+            ids = [m.get("id", "") for m in resp.json().get("data", [])]
+            skip = ("whisper", "tts", "guard", "orpheus")
+            return [i for i in ids if i and not any(s in i for s in skip)]
+        if provider == "ollama_cloud":
+            resp = requests.get(f"{OLLAMA_CLOUD_BASE}/models",
+                                headers={"Authorization": f"Bearer {key}"}, timeout=8)
+            resp.raise_for_status()
+            return [m.get("id", "") for m in resp.json().get("data", []) if m.get("id")]
+        if provider == "openrouter":
+            resp = requests.get(f"{OPENROUTER_BASE}/models", timeout=10)
+            resp.raise_for_status()
+            out: list[str] = []
+            for m in resp.json().get("data", []):
+                mid = m.get("id", "")
+                pricing = m.get("pricing") or {}
+                if mid.endswith(":free") or str(pricing.get("prompt")) in {"0", "0.0"}:
+                    out.append(mid)
+            return sorted(set(out))
+    except Exception:
+        return []
+    return []
+
+
+@st.cache_data(ttl=20, show_spinner=False)
+def ollama_models(host: str) -> list[str]:
+    try:
+        resp = requests.get(f"{host}/api/tags", timeout=3)
+        resp.raise_for_status()
+        return [m["name"] for m in resp.json().get("models", []) if m.get("name")]
+    except Exception:
+        return []
+
+
+def model_names(provider: str, available: dict, keys: dict, local: list[str]) -> list[str]:
+    static = list(PROVIDERS[provider]["models"])
+    if provider == "ollama":
+        return local or static
+    if provider in ("groq", "openrouter", "ollama_cloud") and available.get(provider):
+        return remote_models(provider, keys.get(provider, "")) or static
+    return static
+
+
 def init_state() -> None:
     st.session_state.setdefault("turns", [])
-    st.session_state.setdefault(
-        "usage",
-        {"openai": {"prompt": 0, "completion": 0}, "gemini": {"prompt": 0, "completion": 0}},
-    )
+    st.session_state.setdefault("usage", {p: {"prompt": 0, "completion": 0} for p in PROVIDERS})
     st.session_state.setdefault("system_prompt", DEFAULT_SYSTEM_PROMPT)
+    st.session_state.setdefault("unrestricted_toggle", False)
+    st.session_state.setdefault("_last_toggle", False)
+    st.session_state.setdefault("mode", "single")
+    st.session_state.setdefault("depth", 2)
+    st.session_state.setdefault("synthesize", True)
+    st.session_state.setdefault("temperature", 0.7)
+    st.session_state.setdefault("top_p", 1.0)
+    st.session_state.setdefault("max_tokens", 1200)
+    st.session_state.setdefault("auto_fallback", True)
 
 
-def build_openai_client(api_key: str, base_url: str | None) -> OpenAI:
-    kwargs: dict = {"api_key": api_key}
-    if base_url:
-        kwargs["base_url"] = base_url
-    return OpenAI(**kwargs)
+def build_client(provider: str, api_key: str) -> OpenAI:
+    headers = None
+    if provider == "openrouter":
+        headers = {
+            "HTTP-Referer": "https://chatbot-template.streamlit.app",
+            "X-Title": "Multi-model Chatbot",
+        }
+    return OpenAI(
+        api_key=api_key,
+        base_url=PROVIDERS[provider]["base_url"],
+        default_headers=headers,
+        max_retries=0,
+    )
 
 
 def scroll_to_bottom() -> None:
@@ -143,26 +328,47 @@ def is_reasoning_model(model: str) -> bool:
     return model.split("-")[0] in {"o1", "o3", "o4"}
 
 
-def friendly_error(exc: Exception) -> str:
+def is_oss_model(model: str) -> bool:
+    return "gpt-oss" in model
+
+
+def is_quota_error(exc: Exception) -> bool:
+    body = getattr(exc, "body", None)
+    if isinstance(body, dict):
+        if body.get("code") == "insufficient_quota":
+            return True
+        inner = body.get("error")
+        if isinstance(inner, dict) and inner.get("code") == "insufficient_quota":
+            return True
+    text = str(exc).lower()
+    return "insufficient_quota" in text or "exceeded your current quota" in text
+
+
+def friendly_error(exc: Exception, provider: str) -> str:
+    name = PROVIDERS[provider]["label"]
     if isinstance(exc, ProviderError):
         return str(exc)
     if isinstance(exc, AuthenticationError):
-        return "Invalid OpenAI key."
+        return f"{name}: key rejected. Check {PROVIDERS[provider]['key_name'] or 'the key'}."
     if isinstance(exc, PermissionDeniedError):
-        return "This OpenAI key can't access that model."
+        return f"{name}: this key can't access that model."
     if isinstance(exc, RateLimitError):
-        return "OpenAI rate limit or quota hit."
+        if is_quota_error(exc):
+            return f"{name}: no credit left on the account."
+        return f"{name}: rate or daily limit hit. Wait, or switch model."
     if isinstance(exc, APIConnectionError):
-        return "Couldn't reach OpenAI."
+        return f"Couldn't reach {name}."
     if isinstance(exc, BadRequestError):
-        return f"OpenAI rejected the request: {exc}"
+        return f"{name} rejected the request: {exc}"
     if isinstance(exc, APIError):
-        return f"OpenAI API error: {exc}"
+        return f"{name} API error: {exc}"
+    if isinstance(exc, requests.RequestException):
+        return f"Network error reaching {name}: {exc}"
     return f"{type(exc).__name__}: {exc}"
 
 
 def cost_of(provider: str, model: str, prompt_tokens: int, completion_tokens: int) -> float:
-    prices = PROVIDERS[provider]["models"].get(model, {"in": 0.0, "out": 0.0})
+    prices = PROVIDERS[provider]["models"].get(model, ZERO)
     return prompt_tokens / 1_000_000 * prices["in"] + completion_tokens / 1_000_000 * prices["out"]
 
 
@@ -178,7 +384,6 @@ def add_usage(provider: str, prompt_tokens: int, completion_tokens: int) -> None
 
 
 def prior_context(limit: int) -> str:
-    """Flatten earlier turns into a compact context block."""
     turns = st.session_state.turns[-limit:]
     if not turns:
         return ""
@@ -186,19 +391,23 @@ def prior_context(limit: int) -> str:
     for t in turns:
         lines.append(f"User: {t['user']}")
         for e in t["responses"]:
+            if e.get("error") or e.get("stage") in ("plan", "review"):
+                continue
             lines.append(f"{PROVIDERS[e['provider']]['label']}: {e['content']}")
         if t.get("final"):
             lines.append(f"Final answer: {t['final']}")
     return "\n\n".join(lines)
 
 
-def openai_messages(system: str, context: str, transcript: list[dict], provider: str,
-                    instruction: str) -> list[dict]:
+def chat_messages(system: str, context: str, transcript: list[dict], provider: str,
+                  instruction: str) -> list[dict]:
     body = instruction
     if context:
         body = f"{context}\n\n---\n\n{instruction}"
     messages = [{"role": "system", "content": system}, {"role": "user", "content": body}]
     for e in transcript:
+        if e.get("error"):
+            continue
         role = "assistant" if e["provider"] == provider else "user"
         text = e["content"]
         if e["provider"] != provider:
@@ -217,6 +426,8 @@ def gemini_contents(context: str, transcript: list[dict], provider: str,
         body = f"{context}\n\n---\n\n{instruction}"
     contents = [{"role": "user", "parts": [{"text": body}]}]
     for e in transcript:
+        if e.get("error"):
+            continue
         role = "model" if e["provider"] == provider else "user"
         text = e["content"]
         if e["provider"] != provider:
@@ -233,22 +444,42 @@ def gemini_contents(context: str, transcript: list[dict], provider: str,
 # --------------------------------------------------------------------------- #
 
 
-def stream_openai(api_key: str, base_url: str | None, model: str, messages: list[dict],
-                  temperature: float, max_tokens: int, top_p: float):
-    client = build_openai_client(api_key, base_url)
+def stream_openai_compatible(provider: str, api_key: str, model: str, messages: list[dict],
+                             temperature: float, max_tokens: int, top_p: float):
+    """OpenAI, Groq, OpenRouter and Ollama Cloud all speak this dialect."""
+    client = build_client(provider, api_key)
     kwargs: dict = {"model": model, "messages": messages, "stream": True}
+
     if is_reasoning_model(model):
         kwargs["max_completion_tokens"] = max_tokens
+    elif is_oss_model(model):
+        kwargs["max_completion_tokens"] = max_tokens
+        kwargs["temperature"] = temperature
+        kwargs["reasoning_effort"] = "medium"
     else:
         kwargs["temperature"] = temperature
         kwargs["max_tokens"] = max_tokens
         if top_p < 1.0:
             kwargs["top_p"] = top_p
 
-    try:
-        stream = client.chat.completions.create(stream_options={"include_usage": True}, **kwargs)
-    except (BadRequestError, TypeError):
-        stream = client.chat.completions.create(**kwargs)
+    stream = None
+    for attempt in range(4):
+        try:
+            stream = client.chat.completions.create(
+                stream_options={"include_usage": True}, **kwargs
+            )
+            break
+        except BadRequestError:
+            stream = client.chat.completions.create(**kwargs)
+            break
+        except RateLimitError as exc:
+            if is_quota_error(exc) or attempt == 3:
+                raise
+            time.sleep(2 ** attempt)
+        except APIConnectionError:
+            if attempt == 3:
+                raise
+            time.sleep(2 ** attempt)
 
     for chunk in stream:
         usage = getattr(chunk, "usage", None)
@@ -284,7 +515,14 @@ def stream_gemini(api_key: str, model: str, system: str, contents: list[dict],
     }
 
     def post():
-        return requests.post(url, headers=headers, json=body, stream=True, timeout=(20, 300))
+        resp = None
+        for attempt in range(4):
+            resp = requests.post(url, headers=headers, json=body, stream=True, timeout=(20, 300))
+            if resp.status_code in RETRY_STATUSES and attempt < 3:
+                time.sleep(1.5 * (2 ** attempt))
+                continue
+            return resp
+        return resp
 
     resp = post()
     if resp.status_code == 400 and "thinkingConfig" in gen_cfg:
@@ -297,7 +535,9 @@ def stream_gemini(api_key: str, model: str, system: str, contents: list[dict],
         if resp.status_code in (401, 403):
             raise ProviderError("Gemini key rejected (401/403). Check GEMINI_API_KEY.")
         if resp.status_code == 429:
-            raise ProviderError("Gemini rate limit hit.")
+            raise ProviderError("Gemini rate limit hit. Wait a few seconds or switch model.")
+        if resp.status_code == 503:
+            raise ProviderError("Gemini is overloaded (503). Try again or use flash-lite.")
         raise ProviderError(f"Gemini error {resp.status_code}: {detail}")
 
     for raw in resp.iter_lines(decode_unicode=True):
@@ -328,36 +568,97 @@ def stream_gemini(api_key: str, model: str, system: str, contents: list[dict],
                     yield "text", text
 
 
+def stream_ollama(host: str, model: str, messages: list[dict], temperature: float,
+                  max_tokens: int, top_p: float, think: bool):
+    url = f"{host}/api/chat"
+    body: dict = {
+        "model": model,
+        "messages": messages,
+        "stream": True,
+        "options": {"temperature": temperature, "num_predict": max_tokens},
+    }
+    if top_p < 1.0:
+        body["options"]["top_p"] = top_p
+    if think:
+        body["think"] = True
+
+    def post():
+        resp = requests.post(url, json=body, stream=True, timeout=(10, 600))
+        if resp.status_code == 400 and "think" in body:
+            body.pop("think")
+            resp = requests.post(url, json=body, stream=True, timeout=(10, 600))
+        return resp
+
+    try:
+        resp = post()
+    except requests.RequestException as exc:
+        raise ProviderError(f"Can't reach Ollama at {host}. Is `ollama serve` running?") from exc
+
+    if resp.status_code == 404:
+        raise ProviderError(f"Model `{model}` isn't pulled locally. Run: ollama pull {model}")
+    if resp.status_code != 200:
+        raise ProviderError(f"Ollama error {resp.status_code}: {resp.text[:200]}")
+
+    for line in resp.iter_lines(decode_unicode=True):
+        if not line:
+            continue
+        text_line = line.decode() if isinstance(line, bytes) else line
+        try:
+            payload = json.loads(text_line)
+        except json.JSONDecodeError:
+            continue
+        message = payload.get("message") or {}
+        if message.get("thinking"):
+            yield "thinking", message["thinking"]
+        if message.get("content"):
+            yield "text", message["content"]
+        if payload.get("done"):
+            yield "usage", (payload.get("prompt_eval_count", 0), payload.get("eval_count", 0))
+            break
+
+
 # --------------------------------------------------------------------------- #
 # Turn execution
 # --------------------------------------------------------------------------- #
 
 
 def call_provider(provider: str, settings: dict, transcript: list[dict], instruction: str,
-                  container) -> dict:
-    """Stream one model's reply into `container`; return the stored entry."""
+                  container, stage: str = "answer") -> dict:
     context = settings["context"]
     model = settings["models"][provider]
     system = settings["system_prompt"]
-    entry = {"provider": provider, "model": model, "content": "", "thinking": ""}
+    entry = {"provider": provider, "model": model, "content": "", "thinking": "", "stage": stage}
 
     with container:
-        st.caption(f"**{PROVIDERS[provider]['avatar']} {PROVIDERS[provider]['label']}** · `{model}`")
+        st.caption(
+            f"{STAGE_ICONS.get(stage, '💬')} **{PROVIDERS[provider]['avatar']} "
+            f"{PROVIDERS[provider]['label']}** · `{model}` · {stage}"
+        )
         think_ph = st.empty()
         text_ph = st.empty()
         try:
-            if provider == "openai":
-                stream = stream_openai(
-                    settings["openai_key"], settings["openai_base"], model,
-                    openai_messages(system, context, transcript, provider, instruction),
-                    settings["temperature"], settings["max_tokens"], settings["top_p"],
-                )
-            else:
+            if provider == "gemini":
                 stream = stream_gemini(
-                    settings["gemini_key"], model, system,
+                    settings["keys"]["gemini"], model, system,
                     gemini_contents(context, transcript, provider, instruction),
                     settings["temperature"], settings["max_tokens"], settings["top_p"],
                     settings["show_thinking"],
+                )
+            elif provider == "ollama":
+                stream = stream_ollama(
+                    settings["ollama_host"], model,
+                    chat_messages(system, context, transcript, provider, instruction),
+                    settings["temperature"], settings["max_tokens"], settings["top_p"],
+                    settings["show_thinking"],
+                )
+            else:
+                key = settings["keys"].get(provider, "")
+                if not key:
+                    raise ProviderError(f"{PROVIDERS[provider]['label']}: no API key set.")
+                stream = stream_openai_compatible(
+                    provider, key, model,
+                    chat_messages(system, context, transcript, provider, instruction),
+                    settings["temperature"], settings["max_tokens"], settings["top_p"],
                 )
 
             for kind, value in stream:
@@ -376,7 +677,7 @@ def call_provider(provider: str, settings: dict, transcript: list[dict], instruc
             if not entry["thinking"]:
                 think_ph.empty()
         except Exception as exc:  # noqa: BLE001
-            message = friendly_error(exc)
+            message = friendly_error(exc, provider)
             think_ph.empty()
             text_ph.error(message, icon="🚨")
             entry["content"] = f"⚠️ {message}"
@@ -385,42 +686,143 @@ def call_provider(provider: str, settings: dict, transcript: list[dict], instruc
     return entry
 
 
+def pick_fallback(settings: dict, participants: list[str]) -> str | None:
+    for provider in FALLBACK_ORDER:
+        if provider in participants:
+            continue
+        if settings["available"].get(provider):
+            return provider
+    return None
+
+
+def stage_list(depth: int, participants: list[str]) -> list[str]:
+    stages: list[str] = []
+    if depth >= 3:
+        stages.append("plan")
+    stages.append("answer")
+    if depth >= 2 and len(participants) > 1:
+        stages.extend(["review", "revision"])
+    return stages
+
+
 def run_turn(settings: dict, prompt: str) -> None:
     turn = {"user": prompt, "responses": [], "final": None}
     st.session_state.turns.append(turn)
 
     participants = settings["participants"]
-    rounds = settings["rounds"] if settings["mode"] == "debate" else 1
+    depth = settings["depth"] if settings["mode"] == "debate" else 1
+    stages = stage_list(depth, participants)
 
-    for rnd in range(rounds):
+    for stage in stages:
         for provider in participants:
-            if rnd == 0:
-                instruction = prompt
-            else:
-                instruction = (
-                    f"Round {rnd + 1}. You already answered the question above and can read "
-                    f"the other model's reply. Point out where it is wrong or incomplete, "
-                    f"correct your own answer, and give your improved best answer. "
-                    f"Do not restate the whole conversation."
-                )
+            instruction = prompt if stage in ("plan", "answer") else STAGE_INSTRUCTIONS[stage]
+            if stage == "plan":
+                instruction = f"{STAGE_INSTRUCTIONS['plan']}\n\nQuestion:\n{prompt}"
             with st.chat_message("assistant", avatar=PROVIDERS[provider]["avatar"]):
                 box = st.container()
-            entry = call_provider(provider, settings, turn["responses"], instruction, box)
-            entry["round"] = rnd + 1
+            entry = call_provider(provider, settings, turn["responses"], instruction, box, stage)
             turn["responses"].append(entry)
 
-    if settings["mode"] == "debate" and len(participants) > 1:
+    if settings["mode"] == "debate" and len(participants) > 1 and settings["synthesize"]:
         synth = settings["synthesizer"]
-        st.markdown("### 🏁 Synthesis")
+        st.markdown("### ⚖️ Judgement")
         with st.chat_message("assistant", avatar="⚖️"):
             box = st.container()
-        instruction = (
-            "You are the synthesizer. Below are answers and rebuttals from other models. "
-            "Produce one clean final answer: take what is correct, drop what is wrong, "
-            "resolve contradictions, and note any remaining uncertainty. Address the user directly."
-        )
-        entry = call_provider(synth, settings, turn["responses"], instruction, box)
+        entry = call_provider(synth, settings, turn["responses"],
+                              STAGE_INSTRUCTIONS["judge"], box, "judge")
         turn["final"] = entry["content"]
+        if entry.get("error"):
+            turn["final_error"] = True
+
+    answers = [e for e in turn["responses"] if e.get("stage") in ("answer", "revision")]
+    all_failed = bool(answers) and all(e.get("error") for e in answers)
+    synth_failed = bool(turn.get("final_error"))
+
+    if settings["auto_fallback"] and (all_failed or synth_failed):
+        fallback = pick_fallback(settings, participants)
+        if fallback:
+            st.warning(
+                f"Providers failed — falling back to {PROVIDERS[fallback]['label']}.", icon="🛟"
+            )
+            with st.chat_message("assistant", avatar=PROVIDERS[fallback]["avatar"]):
+                box = st.container()
+            instruction = prompt if all_failed else (
+                "Rewrite the final answer to the user's question using the material above."
+            )
+            entry = call_provider(fallback, settings, turn["responses"], instruction, box, "answer")
+            entry["fallback"] = True
+            if all_failed:
+                turn["responses"].append(entry)
+            else:
+                turn["final"] = entry["content"]
+                turn.pop("final_error", None)
+
+
+# --------------------------------------------------------------------------- #
+# Presets
+# --------------------------------------------------------------------------- #
+
+
+def apply_preset(name: str, available: dict, keys: dict, local: list[str]) -> None:
+    def set_model(provider: str, candidates: list[str]) -> None:
+        names = model_names(provider, available, keys, local)
+        for candidate in candidates:
+            if candidate in names:
+                st.session_state[f"model-{provider}"] = candidate
+                return
+
+    live = [p for p in PROVIDERS if available.get(p)]
+
+    if name == "accuracy":
+        chosen = [p for p in ("gemini", "openai", "groq", "openrouter", "ollama_cloud") if p in live][:3]
+        st.session_state["mode"] = "debate"
+        st.session_state["depth"] = 3
+        st.session_state["synthesize"] = True
+        st.session_state["temperature"] = 0.2
+        for p in PROVIDERS:
+            st.session_state[f"part-{p}"] = p in chosen
+        set_model("gemini", ["gemini-2.5-pro", "gemini-2.5-flash"])
+        set_model("openai", ["gpt-4.1", "gpt-4o"])
+        set_model("groq", ["openai/gpt-oss-120b"])
+        set_model("openrouter", ["deepseek/deepseek-r1:free"])
+        st.session_state["unrestricted_toggle"] = False
+        st.session_state["_last_toggle"] = False
+        st.session_state["system_prompt"] = DEFAULT_SYSTEM_PROMPT
+
+    elif name == "uncensored":
+        st.session_state["mode"] = "single"
+        st.session_state["depth"] = 1
+        st.session_state["temperature"] = 0.9
+        for p in PROVIDERS:
+            st.session_state[f"part-{p}"] = p == "openrouter"
+        st.session_state["provider_single"] = "openrouter"
+        set_model("openrouter", ["venice/uncensored:free"])
+        st.session_state["unrestricted_toggle"] = True
+        st.session_state["_last_toggle"] = True
+        st.session_state["system_prompt"] = UNRESTRICTED_PROMPT
+
+    elif name == "fast":
+        st.session_state["mode"] = "single"
+        st.session_state["depth"] = 1
+        st.session_state["temperature"] = 0.7
+        for p in PROVIDERS:
+            st.session_state[f"part-{p}"] = p == "groq"
+        st.session_state["provider_single"] = "groq"
+        set_model("groq", ["llama-3.1-8b-instant", "openai/gpt-oss-20b"])
+        st.session_state["unrestricted_toggle"] = False
+        st.session_state["_last_toggle"] = False
+        st.session_state["system_prompt"] = DEFAULT_SYSTEM_PROMPT
+
+    elif name == "balanced":
+        chosen = [p for p in ("gemini", "groq", "openrouter") if p in live][:2]
+        st.session_state["mode"] = "debate"
+        st.session_state["depth"] = 2
+        st.session_state["synthesize"] = True
+        st.session_state["temperature"] = 0.5
+        for p in PROVIDERS:
+            st.session_state[f"part-{p}"] = p in chosen
+
+    st.rerun()
 
 
 # --------------------------------------------------------------------------- #
@@ -432,85 +834,148 @@ def render_sidebar() -> dict:
     with st.sidebar:
         st.header("⚙️ Setup")
 
-        openai_key = secret("OPENAI_API_KEY") or ""
-        gemini_key = secret("GEMINI_API_KEY") or ""
         gemini_enabled = as_bool(secret("GEMINI_ENABLED"), True)
-        env_gemini_model = secret("GEMINI_MODEL")
+        keys: dict[str, str] = {}
 
-        if openai_key:
-            st.success("OpenAI key loaded", icon="🟩")
+        for provider in ("openai", "gemini", "groq", "openrouter", "ollama_cloud"):
+            stored = secret(PROVIDERS[provider]["key_name"]) or ""
+            if provider == "gemini" and not gemini_enabled:
+                st.info("Gemini disabled in secrets", icon=PROVIDERS[provider]["avatar"])
+                keys[provider] = ""
+                continue
+            if stored:
+                st.success(f"{PROVIDERS[provider]['label']} key loaded",
+                           icon=PROVIDERS[provider]["avatar"])
+                keys[provider] = stored
+            else:
+                keys[provider] = st.text_input(
+                    f"{PROVIDERS[provider]['label']} key",
+                    type="password", placeholder="paste key", key=f"key-{provider}",
+                ).strip()
+                st.caption(f"[get one]({PROVIDERS[provider]['signup']})")
+
+        host = ollama_host()
+        local_models = ollama_models(host)
+        if local_models:
+            st.success(f"Ollama up · {len(local_models)} model(s)", icon="🖥️")
         else:
-            openai_key = st.text_input("OpenAI API key", type="password", placeholder="sk-...")
+            st.warning("Local Ollama not reachable", icon="🖥️")
+            st.caption(f"Tried `{host}` · optional")
+        if st.button("↻ Refresh keys & models", use_container_width=True):
+            ollama_models.clear()
+            remote_models.clear()
+            st.rerun()
 
-        if not gemini_enabled:
-            st.info("Gemini disabled in secrets", icon="💠")
-        elif gemini_key:
-            st.success("Gemini key loaded", icon="💠")
-        else:
-            gemini_key = st.text_input("Gemini API key", type="password", placeholder="AQ...")
+        available = {
+            "openai": bool(keys["openai"]),
+            "gemini": bool(keys["gemini"]) and gemini_enabled,
+            "groq": bool(keys["groq"]),
+            "openrouter": bool(keys["openrouter"]),
+            "ollama_cloud": bool(keys["ollama_cloud"]),
+            "ollama": bool(local_models),
+        }
+        live = [p for p in PROVIDERS if available[p]]
 
-        have = {"openai": bool(openai_key), "gemini": bool(gemini_key) and gemini_enabled}
+        if live:
+            st.divider()
+            st.header("🎚️ Presets")
+            col_a, col_b = st.columns(2)
+            with col_a:
+                if st.button("🎯 Accuracy", use_container_width=True,
+                             help="3 models, plan, cross-check, judge. Low temperature."):
+                    apply_preset("accuracy", available, keys, local_models)
+                if st.button("🚀 Fast", use_container_width=True,
+                             help="One small Groq model, single pass."):
+                    apply_preset("fast", available, keys, local_models)
+            with col_b:
+                if st.button("🔓 Uncensored", use_container_width=True,
+                             help="Venice Uncensored, unrestricted prompt."):
+                    apply_preset("uncensored", available, keys, local_models)
+                if st.button("⚖️ Balanced", use_container_width=True,
+                             help="Two models, cross-check, judge."):
+                    apply_preset("balanced", available, keys, local_models)
 
         st.divider()
+        st.header("🧠 Behaviour")
+
+        toggle = st.toggle("Unrestricted mode", key="unrestricted_toggle",
+                           help="Swaps the system prompt for a no-disclaimer version.")
+        if st.session_state["_last_toggle"] != toggle:
+            st.session_state["_last_toggle"] = toggle
+            st.session_state["system_prompt"] = (
+                UNRESTRICTED_PROMPT if toggle else DEFAULT_SYSTEM_PROMPT
+            )
+
         st.header("🧭 Mode")
-        mode = st.radio("How should the models work?", list(MODES), format_func=lambda m: MODES[m])
+        mode = st.radio("How should the models work?", list(MODES),
+                        format_func=lambda m: MODES[m], key="mode")
 
         participants: list[str] = []
         if mode == "single":
-            options = [p for p in PROVIDERS if have[p]] or list(PROVIDERS)
+            options = live or list(PROVIDERS)
             only = st.radio("Provider", options,
-                            format_func=lambda p: PROVIDERS[p]["label"], horizontal=True)
+                            format_func=lambda p: PROVIDERS[p]["label"], horizontal=True,
+                            key="provider_single")
             participants = [only]
         else:
             st.caption("Participants")
             for p in PROVIDERS:
-                if have[p] and st.checkbox(PROVIDERS[p]["label"], value=True, key=f"part-{p}"):
-                    participants.append(p)
+                if available[p]:
+                    if st.checkbox(PROVIDERS[p]["label"], key=f"part-{p}"):
+                        participants.append(p)
 
         st.divider()
         st.header("🤖 Models")
         models: dict[str, str] = {}
         for p in PROVIDERS:
-            names = list(PROVIDERS[p]["models"])
-            if p == "gemini" and env_gemini_model in names:
-                default = env_gemini_model
-            else:
-                default = names[0]
+            names = model_names(p, available, keys, local_models)
+            env_model = secret("GEMINI_MODEL") if p == "gemini" else None
+            default = env_model if env_model in names else names[0]
             models[p] = st.selectbox(
-                PROVIDERS[p]["label"],
-                names,
-                index=names.index(default),
-                format_func=lambda m, p=p: PROVIDERS[p]["models"][m]["label"],
+                PROVIDERS[p]["label"], names, index=names.index(default),
+                format_func=lambda m, p=p: PROVIDERS[p]["models"].get(m, {}).get("label", m),
                 key=f"model-{p}",
             )
 
         with st.expander("Advanced", expanded=False):
-            temperature = st.slider("Temperature", 0.0, 2.0, 0.7, 0.05)
-            top_p = st.slider("Top-p", 0.1, 1.0, 1.0, 0.05)
-            max_tokens = st.slider("Max output tokens", 128, 4096, 1200, 128)
+            temperature = st.slider("Temperature", 0.0, 2.0, step=0.05, key="temperature")
+            top_p = st.slider("Top-p", 0.1, 1.0, step=0.05, key="top_p")
+            max_tokens = st.slider("Max output tokens", 128, 4096, step=128, key="max_tokens")
             history = st.select_slider("Turns of context", HISTORY_CHOICES, value=10)
             show_thinking = st.toggle("Show thinking", value=True)
-            rounds = st.slider("Debate rounds", 1, 3, 2, disabled=mode != "debate")
+            auto_fallback = st.toggle(
+                "Auto-fallback when providers fail", key="auto_fallback",
+                disabled=not any(available[p] for p in FALLBACK_ORDER),
+                help="Re-runs a failed turn on the next available provider.",
+            )
+            depth = st.select_slider(
+                "Reasoning depth", options=[1, 2, 3], key="depth",
+                format_func=lambda d: DEPTH_LABELS[d], disabled=mode != "debate",
+            )
+            synthesize = st.toggle("Judge and merge at the end", key="synthesize",
+                                   disabled=mode != "debate")
             synthesizer = st.selectbox(
-                "Synthesizer", participants or list(PROVIDERS),
+                "Judge model", participants or list(PROVIDERS),
                 format_func=lambda p: PROVIDERS[p]["label"], disabled=mode != "debate",
             )
+            if mode == "debate" and participants:
+                calls = len(stage_list(depth, participants)) * len(participants)
+                calls += 1 if (synthesize and len(participants) > 1) else 0
+                st.caption(f"≈ {calls} API calls per message")
 
-        system_prompt = st.text_area("System prompt", key="system_prompt", height=110)
+        system_prompt = st.text_area("System prompt", key="system_prompt", height=140)
 
         st.divider()
         u = st.session_state.usage
         total = sum(b["prompt"] + b["completion"] for b in u.values())
         est = sum(cost_of(p, models[p], b["prompt"], b["completion"]) for p, b in u.items())
         st.caption(f"{len(st.session_state.turns)} turns · {total:,} tokens · ~${est:.4f}")
+        st.caption("Ollama Cloud and free models aren't price-tracked.")
 
         if st.button("🧹 Clear chat", use_container_width=True,
                      disabled=not st.session_state.turns):
             st.session_state.turns = []
-            st.session_state.usage = {
-                "openai": {"prompt": 0, "completion": 0},
-                "gemini": {"prompt": 0, "completion": 0},
-            }
+            st.session_state.usage = {p: {"prompt": 0, "completion": 0} for p in PROVIDERS}
             st.rerun()
 
         if st.session_state.turns:
@@ -522,10 +987,12 @@ def render_sidebar() -> dict:
                 use_container_width=True,
             )
 
+        st.caption(f"v{APP_VERSION}")
+
     return {
-        "openai_key": openai_key.strip(),
-        "openai_base": (secret("OPENAI_BASE_URL") or "").strip() or None,
-        "gemini_key": gemini_key.strip(),
+        "keys": keys,
+        "available": available,
+        "ollama_host": host,
         "models": models,
         "mode": mode,
         "participants": participants,
@@ -534,7 +1001,9 @@ def render_sidebar() -> dict:
         "max_tokens": max_tokens,
         "context": prior_context(history),
         "show_thinking": show_thinking,
-        "rounds": rounds,
+        "auto_fallback": auto_fallback,
+        "depth": depth,
+        "synthesize": synthesize,
         "synthesizer": synthesizer,
         "system_prompt": system_prompt.strip() or DEFAULT_SYSTEM_PROMPT,
     }
@@ -547,25 +1016,36 @@ def render_sidebar() -> dict:
 
 def render_entry(entry: dict) -> None:
     provider = entry["provider"]
+    stage = entry.get("stage", "answer")
     with st.chat_message("assistant", avatar=PROVIDERS[provider]["avatar"]):
+        suffix = " · fallback" if entry.get("fallback") else ""
         st.caption(
-            f"**{PROVIDERS[provider]['label']}** · `{entry['model']}` · round {entry.get('round', 1)}"
+            f"{STAGE_ICONS.get(stage, '💬')} **{PROVIDERS[provider]['label']}** · "
+            f"`{entry['model']}` · {stage}{suffix}"
         )
         if entry.get("thinking"):
             with st.expander("🧠 Thinking", expanded=False):
                 st.markdown(entry["thinking"])
-        st.markdown(entry["content"])
+        if stage in ("plan", "review"):
+            with st.expander(f"{STAGE_ICONS[stage]} {stage.title()}", expanded=False):
+                st.markdown(entry["content"])
+        else:
+            st.markdown(entry["content"])
 
 
 def main() -> None:
     init_state()
     st.title("🧠 Multi-model Chatbot")
-    st.caption("OpenAI + Gemini. Switch, run them side by side, or let them debate and synthesize.")
+    st.caption(
+        "OpenAI · Gemini · Groq · OpenRouter · Ollama Cloud · local Ollama. "
+        "One model, several together, or a plan/check/revise pipeline."
+    )
 
     settings = render_sidebar()
 
-    if not (settings["openai_key"] or settings["gemini_key"]):
-        st.info("Add at least one API key to continue.", icon="🗝️")
+    if not any(settings["available"].values()):
+        st.info("Add a free key in the sidebar — Groq or OpenRouter take about a minute.",
+                icon="🗝️")
         return
     if not settings["participants"]:
         st.info("Pick at least one provider under Mode.", icon="🧭")
